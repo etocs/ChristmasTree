@@ -206,6 +206,8 @@
         let lastFrameHadHand = false;
         let rotationVelocity = { x: 0, y: 0 };
 
+        let gestureSession = 0;
+        let gestureFrame = 0;
         let gestureActive = false;
         let gestureStarting = false;
         let handLandmarkerInstance = null;
@@ -286,7 +288,16 @@
             scene.add(photoRing);
 
             setupPointerControls();
-            document.getElementById('gesture-btn').addEventListener('click', startGesture);
+            document.getElementById('gesture-btn').addEventListener('click', () => {
+                if (gestureActive || gestureStarting) stopGesture();
+                else startGesture();
+            });
+            window.addEventListener('pagehide', () => {
+                if (gestureActive || gestureStarting) stopGesture();
+            });
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden && (gestureActive || gestureStarting)) stopGesture();
+            });
             window.addEventListener('resize', onWindowResize);
             window.addEventListener('keydown', (e) => { if (e.key === 'Escape') exitZoom(); });
 
@@ -914,12 +925,30 @@
             }
         }
 
+        function stopGesture() {
+            // Invalidate pending permission/play promises before releasing the stream.
+            gestureSession++;
+            gestureActive = gestureStarting = isHandPresent = lastFrameHadHand = false;
+            cancelAnimationFrame(gestureFrame);
+            lastVideoTime = -1;
+            const video = document.getElementById('input-video');
+            const stream = video.srcObject;
+            video.pause();
+            video.srcObject = null;
+            stream?.getTracks().forEach(track => track.stop());
+            document.getElementById('video-container').classList.remove('active');
+            const btn = document.getElementById('gesture-btn');
+            btn.disabled = false;
+            btn.textContent = '开启手势';
+            updateStatus('摄像头已关闭，可拖动旋转', '#fff');
+        }
+
         async function startGesture() {
             if (gestureActive || gestureStarting) return;
+            const session = ++gestureSession;
             gestureStarting = true;
             const btn = document.getElementById('gesture-btn');
-            btn.disabled = true;
-            btn.textContent = '模型加载中…';
+            btn.textContent = '取消手势';
             updateStatus('正在加载本地视觉模型…', '#ffd60a');
 
             try {
@@ -942,6 +971,10 @@
                         console.warn('GPU delegate unavailable, falling back to CPU.', gpuError);
                         landmarker = await visionLib.HandLandmarker.createFromOptions(vision, options('CPU'));
                     }
+                    if (session !== gestureSession) {
+                        landmarker.close();
+                        return;
+                    }
                     handLandmarkerInstance = landmarker;
                 }
 
@@ -954,19 +987,28 @@
                     wrapped.cause = camError;
                     throw wrapped;
                 }
+                if (session !== gestureSession) {
+                    stream.getTracks().forEach(track => track.stop());
+                    return;
+                }
                 video.srcObject = stream;
-                await video.play().catch(() => {});
+                stream.getVideoTracks().forEach(track => track.addEventListener('ended', () => {
+                    if (session === gestureSession) stopGesture();
+                }, { once: true }));
+                await video.play();
+                if (session !== gestureSession) return;
                 document.getElementById('video-container').classList.add('active');
 
                 gestureActive = true;
                 gestureStarting = false;
                 btn.disabled = false;
-                btn.textContent = '手势已开启';
+                btn.textContent = '关闭手势';
                 updateStatus('系统就绪，请伸手（也可拖动旋转）', '#39d353');
 
-                if (video.readyState >= 2) predictWebcam(landmarker, video);
-                else video.addEventListener('loadeddata', () => predictWebcam(landmarker, video), { once: true });
+                predictWebcam(landmarker, video);
             } catch (error) {
+                if (session !== gestureSession) return;
+                stopGesture();
                 console.warn('Gesture setup failed:', error);
                 const cameraDenied = typeof error?.message === 'string' && error.message.startsWith('CAMERA:');
                 gestureStarting = false;
@@ -978,7 +1020,8 @@
 
         function predictWebcam(handLandmarker, video) {
             if (!gestureActive) return;
-            requestAnimationFrame(() => predictWebcam(handLandmarker, video));
+            gestureFrame = requestAnimationFrame(() => predictWebcam(handLandmarker, video));
+            if (video.readyState < 2) return;
 
             const now = performance.now();
             if (video.currentTime === lastVideoTime || now - lastPredictionTime < PREDICTION_INTERVAL) return;
@@ -990,7 +1033,7 @@
                 drawAndProcess(video, result);
             } catch (error) {
                 console.warn('Hand detection stopped:', error);
-                gestureActive = false;
+                stopGesture();
                 updateStatus('手势识别异常，请拖动旋转', '#ffa94d');
             }
         }
